@@ -1,11 +1,16 @@
 package com.example.njdkeys;
 
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.IOException;
 import java.lang.reflect.Field;
-import java.util.LinkedList;
+import java.util.Properties;
 
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.Gui;
-import net.minecraft.client.gui.ScaledResolution;
+import net.minecraft.client.gui.GuiScreen;
+import net.minecraft.client.renderer.GlStateManager;
 import net.minecraft.client.settings.KeyBinding;
 import net.minecraft.entity.EntityLivingBase;
 import net.minecraft.entity.player.EntityPlayer;
@@ -21,58 +26,101 @@ import net.minecraftforge.fml.common.gameevent.InputEvent;
 import net.minecraftforge.fml.common.gameevent.TickEvent;
 import net.minecraftforge.fml.relauncher.ReflectionHelper;
 import org.lwjgl.input.Keyboard;
+import org.lwjgl.input.Mouse;
 
 /**
- * No Jump Delay + keystrokes overlay with jump timing (Forge 1.8.9).
+ * No Jump Delay + keystrokes overlay (Forge 1.8.9).
  *
- * - Zeroes EntityLivingBase.jumpTicks every tick, so holding space jumps the
- *   instant you land (no 10-tick delay).
- * - Draws WASD + SPACE boxes, a scrolling per-tick timeline of your space
- *   presses (green = held) with a ground strip (blue = on ground), and
- *   ground/air tick counters so you can time slab / stair / 1+ block jumps.
- *
- * Toggle with the N key (rebindable in Controls).
+ * - N key: toggle no jump delay.
+ * - K key: open the editor to drag the keystrokes around (scroll = resize, R = reset, ESC = save).
+ * - The SPACE box flashes once per real jump / tap instead of staying lit while held.
  */
-@Mod(modid = "njdkeys", name = "NJD Keystrokes", version = "1.0", clientSideOnly = true)
+@Mod(modid = "njdkeys", name = "NJD Keystrokes", version = "1.1", clientSideOnly = true)
 public class NJDKeystrokes {
 
-    private static final int HISTORY = 40; // ticks shown in the timeline (2 seconds)
+    private static final int KEYS_W = 64;
+    private static final int KEYS_H = 58;
+    private static final int FLASH_TICKS = 3; // how long the space box lights up per jump
 
     private final Minecraft mc = Minecraft.getMinecraft();
     private final KeyBinding toggleKey = new KeyBinding("Toggle NJD", Keyboard.KEY_N, "NJD Keystrokes");
+    private final KeyBinding editKey = new KeyBinding("Move keystrokes", Keyboard.KEY_K, "NJD Keystrokes");
 
     private Field jumpTicksField;
     private boolean njdEnabled = true;
+    private boolean warnedHook = false;
 
-    // timeline data: one entry per client tick
-    private final LinkedList<boolean[]> history = new LinkedList<boolean[]>(); // {spaceDown, onGround}
+    // overlay position / size (saved to config/njdkeys.properties)
+    private int keysX = 8;
+    private int keysY = 100;
+    private float keysScale = 1.0F;
 
+    // space box state
     private boolean lastOnGround = true;
-    private int groundTicks = 0;
-    private int airTicks = 0;
-    private int lastGround = 0;
-    private int lastAir = 0;
+    private int tapFlash = 0;
+    private int heldTicks = 0;
+    private boolean spaceLit = false;
 
     @EventHandler
     public void init(FMLInitializationEvent event) {
         try {
-            // SRG name first (normal game), MCP name second (dev environment)
-            jumpTicksField = ReflectionHelper.findField(EntityLivingBase.class, "field_70773_bE", "jumpTicks");
+            // SRG name first (normal game), MCP name second (dev), obf name last
+            jumpTicksField = ReflectionHelper.findField(EntityLivingBase.class, "field_70773_bE", "jumpTicks", "bn");
             jumpTicksField.setAccessible(true);
         } catch (Exception e) {
             System.err.println("[NJDKeystrokes] Could not find jumpTicks field: " + e);
             jumpTicksField = null;
         }
+        loadConfig();
         ClientRegistry.registerKeyBinding(toggleKey);
+        ClientRegistry.registerKeyBinding(editKey);
         MinecraftForge.EVENT_BUS.register(this);
-        FMLCommonHandler_register();
-    }
-
-    // Forge 1.8.9 posts tick/input events on the FML bus, which is the same as the
-    // Forge bus once registered through MinecraftForge.EVENT_BUS in 1.8.9.
-    private void FMLCommonHandler_register() {
         net.minecraftforge.fml.common.FMLCommonHandler.instance().bus().register(this);
     }
+
+    // ---------- config ----------
+
+    private File configFile() {
+        return new File(mc.mcDataDir, "config/njdkeys.properties");
+    }
+
+    private void loadConfig() {
+        try {
+            File f = configFile();
+            if (!f.exists()) return;
+            Properties pr = new Properties();
+            FileInputStream in = new FileInputStream(f);
+            try {
+                pr.load(in);
+            } finally {
+                in.close();
+            }
+            keysX = Integer.parseInt(pr.getProperty("x", "8"));
+            keysY = Integer.parseInt(pr.getProperty("y", "100"));
+            keysScale = Float.parseFloat(pr.getProperty("scale", "1.0"));
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void saveConfig() {
+        try {
+            File f = configFile();
+            f.getParentFile().mkdirs();
+            Properties pr = new Properties();
+            pr.setProperty("x", String.valueOf(keysX));
+            pr.setProperty("y", String.valueOf(keysY));
+            pr.setProperty("scale", String.valueOf(keysScale));
+            FileOutputStream out = new FileOutputStream(f);
+            try {
+                pr.store(out, "NJD Keystrokes");
+            } finally {
+                out.close();
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    // ---------- events ----------
 
     @SubscribeEvent
     public void onKey(InputEvent.KeyInputEvent e) {
@@ -80,8 +128,11 @@ public class NJDKeystrokes {
             njdEnabled = !njdEnabled;
             if (mc.thePlayer != null) {
                 mc.thePlayer.addChatMessage(new ChatComponentText(
-                        "\u00a77[NJD] " + (njdEnabled ? "\u00a7aON" : "\u00a7cOFF")));
+                        "§7[NJD] " + (njdEnabled ? "§aON" : "§cOFF")));
             }
+        }
+        if (editKey.isPressed() && mc.currentScreen == null) {
+            mc.displayGuiScreen(new EditorScreen(this));
         }
     }
 
@@ -91,6 +142,11 @@ public class NJDKeystrokes {
         if (p == null || mc.theWorld == null) return;
 
         if (e.phase == TickEvent.Phase.START) {
+            if (jumpTicksField == null && !warnedHook) {
+                warnedHook = true;
+                p.addChatMessage(new ChatComponentText(
+                        "§c[NJD] Could not hook jump delay, NJD will not work. Check the game log."));
+            }
             // runs before the player's onLivingUpdate, so the jump check sees 0
             if (njdEnabled && jumpTicksField != null) {
                 try {
@@ -102,81 +158,44 @@ public class NJDKeystrokes {
             return;
         }
 
-        // END phase: record this tick
-        boolean space = mc.currentScreen == null && mc.gameSettings.keyBindJump.isKeyDown();
+        // END phase
+        boolean rawDown = mc.currentScreen == null && mc.gameSettings.keyBindJump.isKeyDown();
+        heldTicks = rawDown ? heldTicks + 1 : 0;
+
         boolean onGround = p.onGround;
-
-        history.addLast(new boolean[] { space, onGround });
-        while (history.size() > HISTORY) history.removeFirst();
-
-        if (onGround) {
-            if (!lastOnGround) { // just landed
-                lastAir = airTicks;
-                airTicks = 0;
-                groundTicks = 0;
-            }
-            groundTicks++;
-        } else {
-            if (lastOnGround) { // just left the ground
-                lastGround = groundTicks;
-                groundTicks = 0;
-                airTicks = 0;
-            }
-            airTicks++;
+        if (lastOnGround && !onGround && p.motionY > 0) {
+            tapFlash = FLASH_TICKS; // a real jump just happened
+        } else if (tapFlash > 0) {
+            tapFlash--;
         }
         lastOnGround = onGround;
+
+        // lit on each real jump, or on a short manual tap; NOT while the key is just held
+        spaceLit = tapFlash > 0 || (rawDown && heldTicks <= 2);
     }
 
     @SubscribeEvent
     public void onRender(RenderGameOverlayEvent.Post e) {
         if (e.type != RenderGameOverlayEvent.ElementType.ALL) return;
         if (mc.thePlayer == null || mc.gameSettings.showDebugInfo) return;
+        if (mc.currentScreen instanceof EditorScreen) return;
+        drawKeys(keysX, keysY, keysScale, spaceLit);
+    }
 
-        ScaledResolution sr = e.resolution;
-        int x = 8;
-        int y = sr.getScaledHeight() / 2 - 40;
+    // ---------- drawing ----------
 
-        int box = 20;
-        int gap = 2;
+    private void drawKeys(int x, int y, float scale, boolean space) {
+        GlStateManager.pushMatrix();
+        GlStateManager.translate((float) x, (float) y, 0.0F);
+        GlStateManager.scale(scale, scale, 1.0F);
 
-        // WASD
-        drawKey(x + box + gap, y, box, box, "W", mc.gameSettings.keyBindForward.isKeyDown());
-        drawKey(x, y + box + gap, box, box, "A", mc.gameSettings.keyBindLeft.isKeyDown());
-        drawKey(x + box + gap, y + box + gap, box, box, "S", mc.gameSettings.keyBindBack.isKeyDown());
-        drawKey(x + 2 * (box + gap), y + box + gap, box, box, "D", mc.gameSettings.keyBindRight.isKeyDown());
+        drawKey(22, 0, 20, 20, "W", mc.gameSettings.keyBindForward.isKeyDown());
+        drawKey(0, 22, 20, 20, "A", mc.gameSettings.keyBindLeft.isKeyDown());
+        drawKey(22, 22, 20, 20, "S", mc.gameSettings.keyBindBack.isKeyDown());
+        drawKey(44, 22, 20, 20, "D", mc.gameSettings.keyBindRight.isKeyDown());
+        drawKey(0, 44, KEYS_W, 14, "SPACE", space);
 
-        // space bar
-        int spaceY = y + 2 * (box + gap);
-        int spaceW = 3 * box + 2 * gap;
-        boolean space = mc.gameSettings.keyBindJump.isKeyDown();
-        drawKey(x, spaceY, spaceW, 14, "SPACE", space);
-
-        // timeline of space taps / ground contact
-        int tlY = spaceY + 14 + gap + 2;
-        int colW = Math.max(1, spaceW / HISTORY);
-        int tlW = colW * HISTORY;
-        Gui.drawRect(x, tlY, x + tlW, tlY + 14, 0x80000000);
-
-        int i = 0;
-        int offset = HISTORY - history.size(); // newest on the right
-        for (boolean[] h : history) {
-            int cx = x + (offset + i) * colW;
-            if (h[0]) { // space held this tick
-                Gui.drawRect(cx, tlY, cx + colW, tlY + 9, 0xFF55FF55);
-            }
-            // ground strip
-            Gui.drawRect(cx, tlY + 10, cx + colW, tlY + 14, h[1] ? 0xFF5599FF : 0xFF333333);
-            i++;
-        }
-
-        // timing readout
-        int textY = tlY + 18;
-        mc.fontRendererObj.drawStringWithShadow(
-                "Ground: " + groundTicks + "t  (last " + lastGround + "t)", x, textY, 0xFFFFFF);
-        mc.fontRendererObj.drawStringWithShadow(
-                "Air: " + airTicks + "t  (last " + lastAir + "t)", x, textY + 10, 0xFFFFFF);
-        mc.fontRendererObj.drawStringWithShadow(
-                "NJD: " + (njdEnabled ? "\u00a7aON" : "\u00a7cOFF"), x, textY + 20, 0xFFFFFF);
+        GlStateManager.popMatrix();
     }
 
     private void drawKey(int x, int y, int w, int h, String label, boolean down) {
@@ -184,5 +203,90 @@ public class NJDKeystrokes {
         int color = down ? 0x000000 : 0xFFFFFF;
         int tw = mc.fontRendererObj.getStringWidth(label);
         mc.fontRendererObj.drawString(label, x + (w - tw) / 2, y + (h - 8) / 2, color);
+    }
+
+    // ---------- editor screen ----------
+
+    public static class EditorScreen extends GuiScreen {
+        private final NJDKeystrokes mod;
+        private boolean dragging = false;
+        private int grabX, grabY;
+
+        EditorScreen(NJDKeystrokes mod) {
+            this.mod = mod;
+        }
+
+        private boolean inside(int mx, int my) {
+            int w = (int) (KEYS_W * mod.keysScale);
+            int h = (int) (KEYS_H * mod.keysScale);
+            return mx >= mod.keysX && mx <= mod.keysX + w && my >= mod.keysY && my <= mod.keysY + h;
+        }
+
+        @Override
+        public void drawScreen(int mouseX, int mouseY, float partialTicks) {
+            drawDefaultBackground();
+            mod.drawKeys(mod.keysX, mod.keysY, mod.keysScale, false);
+            drawCenteredString(fontRendererObj,
+                    "Drag to move  |  Scroll to resize  |  R to reset  |  ESC to save",
+                    width / 2, 12, 0xFFFFFF);
+            super.drawScreen(mouseX, mouseY, partialTicks);
+        }
+
+        @Override
+        protected void mouseClicked(int mouseX, int mouseY, int mouseButton) throws IOException {
+            if (mouseButton == 0 && inside(mouseX, mouseY)) {
+                dragging = true;
+                grabX = mouseX - mod.keysX;
+                grabY = mouseY - mod.keysY;
+            }
+            super.mouseClicked(mouseX, mouseY, mouseButton);
+        }
+
+        @Override
+        protected void mouseClickMove(int mouseX, int mouseY, int clickedMouseButton, long timeSinceLastClick) {
+            if (dragging) {
+                int w = (int) (KEYS_W * mod.keysScale);
+                int h = (int) (KEYS_H * mod.keysScale);
+                mod.keysX = Math.max(0, Math.min(width - w, mouseX - grabX));
+                mod.keysY = Math.max(0, Math.min(height - h, mouseY - grabY));
+            }
+        }
+
+        @Override
+        protected void mouseReleased(int mouseX, int mouseY, int state) {
+            dragging = false;
+            super.mouseReleased(mouseX, mouseY, state);
+        }
+
+        @Override
+        public void handleMouseInput() throws IOException {
+            super.handleMouseInput();
+            int wheel = Mouse.getEventDWheel();
+            if (wheel != 0) {
+                float s = mod.keysScale + (wheel > 0 ? 0.1F : -0.1F);
+                mod.keysScale = Math.max(0.5F, Math.min(3.0F, s));
+            }
+        }
+
+        @Override
+        protected void keyTyped(char typedChar, int keyCode) throws IOException {
+            if (keyCode == Keyboard.KEY_R) {
+                mod.keysX = 8;
+                mod.keysY = 100;
+                mod.keysScale = 1.0F;
+            } else {
+                super.keyTyped(typedChar, keyCode);
+            }
+        }
+
+        @Override
+        public void onGuiClosed() {
+            mod.saveConfig();
+        }
+
+        @Override
+        public boolean doesGuiPauseGame() {
+            return false;
+        }
     }
 }
