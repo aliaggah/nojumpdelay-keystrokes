@@ -40,7 +40,7 @@ public class NJDKeystrokes {
 
     private static final int KEYS_W = 64;
     private static final int KEYS_H = 58;
-    private static final int FLASH_TICKS = 3; // how long the space box lights up per jump
+    private static final int MAX_FLASH_TICKS = 3; // longest the space box lights up per jump
 
     private final Minecraft mc = Minecraft.getMinecraft();
     private final KeyBinding toggleKey = new KeyBinding("Toggle NJD", Keyboard.KEY_N, "NJD Keystrokes");
@@ -60,6 +60,9 @@ public class NJDKeystrokes {
     private int tapFlash = 0;
     private int heldTicks = 0;
     private boolean spaceLit = false;
+    private int sinceJump = 999;      // ticks since the last jump
+    private int lastInterval = 0;     // ticks between the last two jumps
+    private String spaceLabel = "SPACE";
 
     @EventHandler
     public void init(FMLInitializationEvent event) {
@@ -163,15 +166,36 @@ public class NJDKeystrokes {
         heldTicks = rawDown ? heldTicks + 1 : 0;
 
         boolean onGround = p.onGround;
-        if (lastOnGround && !onGround && p.motionY > 0) {
-            tapFlash = FLASH_TICKS; // a real jump just happened
-        } else if (tapFlash > 0) {
-            tapFlash--;
+        sinceJump = Math.min(sinceJump + 1, 999);
+
+        boolean jumped = false;
+        if (jumpTicksField != null) {
+            try {
+                // the game sets jumpTicks to 10 in the exact tick a jump happens
+                // (works for head hitters too, unlike checking upward speed)
+                jumped = jumpTicksField.getInt(p) == 10;
+            } catch (Exception ex) {
+                jumpTicksField = null;
+            }
+        }
+        if (jumpTicksField == null) {
+            jumped = lastOnGround && !onGround && p.motionY > 0;
         }
         lastOnGround = onGround;
 
+        if (jumped) {
+            lastInterval = (sinceJump <= 99) ? sinceJump : 0;
+            // fast jumps (head hitters) flash for 1 tick so every tap is visible
+            tapFlash = (lastInterval > 0 && lastInterval <= 3) ? 1 : MAX_FLASH_TICKS;
+            sinceJump = 0;
+        } else if (tapFlash > 0) {
+            tapFlash--;
+        }
+
         // lit on each real jump, or on a short manual tap; NOT while the key is just held
         spaceLit = tapFlash > 0 || (rawDown && heldTicks <= 2);
+        // show the ticks between the last two jumps (for timing slab / stair boosts)
+        spaceLabel = (lastInterval > 0 && sinceJump < 60) ? "SPACE " + lastInterval + "t" : "SPACE";
     }
 
     @SubscribeEvent
@@ -179,12 +203,12 @@ public class NJDKeystrokes {
         if (e.type != RenderGameOverlayEvent.ElementType.ALL) return;
         if (mc.thePlayer == null || mc.gameSettings.showDebugInfo) return;
         if (mc.currentScreen instanceof EditorScreen) return;
-        drawKeys(keysX, keysY, keysScale, spaceLit);
+        drawKeys(keysX, keysY, keysScale, spaceLit, spaceLabel);
     }
 
     // ---------- drawing ----------
 
-    private void drawKeys(int x, int y, float scale, boolean space) {
+    private void drawKeys(int x, int y, float scale, boolean space, String spaceText) {
         GlStateManager.pushMatrix();
         GlStateManager.translate((float) x, (float) y, 0.0F);
         GlStateManager.scale(scale, scale, 1.0F);
@@ -193,7 +217,7 @@ public class NJDKeystrokes {
         drawKey(0, 22, 20, 20, "A", mc.gameSettings.keyBindLeft.isKeyDown());
         drawKey(22, 22, 20, 20, "S", mc.gameSettings.keyBindBack.isKeyDown());
         drawKey(44, 22, 20, 20, "D", mc.gameSettings.keyBindRight.isKeyDown());
-        drawKey(0, 44, KEYS_W, 14, "SPACE", space);
+        drawKey(0, 44, KEYS_W, 14, spaceText, space);
 
         GlStateManager.popMatrix();
     }
@@ -225,7 +249,7 @@ public class NJDKeystrokes {
         @Override
         public void drawScreen(int mouseX, int mouseY, float partialTicks) {
             drawDefaultBackground();
-            mod.drawKeys(mod.keysX, mod.keysY, mod.keysScale, false);
+            mod.drawKeys(mod.keysX, mod.keysY, mod.keysScale, false, "SPACE");
             drawCenteredString(fontRendererObj,
                     "Drag to move  |  Scroll to resize  |  R to reset  |  ESC to save",
                     width / 2, 12, 0xFFFFFF);
