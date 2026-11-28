@@ -1,0 +1,10 @@
+[
+  {
+    "modid": "njdkeys",
+    "name": "NJD Keystrokes",
+    "description": "No jump delay plus a keystrokes overlay with jump timing.",
+    "version": "${version}",
+    "mcversion": "1.8.9",
+    "authorList": []
+  }
+]
